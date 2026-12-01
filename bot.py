@@ -27,6 +27,31 @@ def load_env():
 
 load_env()
 E = os.environ.get
+CREDS = os.path.join(BASE, ".creds.json")   # local only, chmod 600, written by /login and /ssid
+
+
+def creds():
+    return read_json(CREDS, {})
+
+
+def save_creds(d):
+    fd = os.open(CREDS, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(d, f)
+    os.chmod(CREDS, 0o600)
+
+
+def wipe_creds():
+    try:
+        os.remove(CREDS)
+    except FileNotFoundError:
+        pass
+    for k in ("PO_EMAIL", "PO_PASSWORD", "PO_SSID_DEMO", "PO_SSID_REAL"):
+        os.environ.pop(k, None)
+
+
+def cred(key, envkey):
+    return creds().get(key) or E(envkey) or ""
 ASSETS = [a.strip() for a in E("ASSETS", "EURUSD_otc,GBPUSD_otc,USDJPY_otc,AUDUSD_otc").split(",") if a.strip()]
 DEMO_AMOUNT = float(E("DEMO_AMOUNT", "1"))
 EXPIRY = int(E("EXPIRY_SECONDS", "60"))
@@ -103,12 +128,18 @@ def signal(candles):
 # ---------------- Pocket Option session ----------------
 def browser_login(demo):
     """Log in with a real browser and return the SSID frame. Reads .env only."""
-    from playwright.sync_api import sync_playwright
-    email, pw = E("PO_EMAIL"), E("PO_PASSWORD")
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        raise RuntimeError("playwright is not installed. Use /ssid instead (see README_AR.txt)")
+    email, pw = cred("email", "PO_EMAIL"), cred("password", "PO_PASSWORD")
     if not email or not pw:
-        raise RuntimeError("PO_EMAIL / PO_PASSWORD missing in .env (or set PO_SSID_DEMO)")
+        raise RuntimeError("No login saved. Send /login EMAIL PASSWORD (or /ssid SESSION) to the bot")
     with sync_playwright() as p:
-        b = p.chromium.launch(headless=True)
+        try:
+            b = p.chromium.launch(headless=True)
+        except Exception:
+            raise RuntimeError("Chromium is not available on this machine. Use /ssid instead (see README_AR.txt)")
         ctx = b.new_context(viewport={"width": 1280, "height": 800})
         pg = ctx.new_page()
         pg.goto("https://pocketoption.com/en/login/", timeout=60000)
@@ -134,7 +165,7 @@ def browser_login(demo):
 def connect(mode):
     from BinaryOptionsToolsV2 import PocketOption
     demo = mode == "demo"
-    ssid = E("PO_SSID_DEMO") if demo else E("PO_SSID_REAL")
+    ssid = cred("ssid_demo", "PO_SSID_DEMO") if demo else cred("ssid_real", "PO_SSID_REAL")
     if not ssid:
         ssid = browser_login(demo)
     cl = PocketOption(ssid)
@@ -331,7 +362,14 @@ class Telegram:
             except Exception:
                 pass
 
-    def handle(self, chat, text):
+    def delete_msg(self, chat, mid):
+        try:
+            self.call("deleteMessage", chat_id=chat, message_id=mid)
+            return True
+        except Exception:
+            return False
+
+    def handle(self, chat, text, mid=None):
         owner = read_json(STATE, {}).get("chat_id")
         parts = text.strip().split()
         cmd = parts[0].lower().split("@")[0] if parts else ""
@@ -346,8 +384,34 @@ class Telegram:
         if chat != owner:
             return
         w = self.worker
-        if cmd in ("/help", "/start"):
-            self.send("/status /trades /balance /start_bot /stop_bot /mode /mode demo /mode real", chat)
+        if cmd in ("/login", "/ssid"):
+            # delete the message first, never log or echo the values
+            gone = self.delete_msg(chat, mid) if mid else False
+            warn = "" if gone else "\nWARNING: could not delete your message. Delete it yourself now."
+            if w.thread and w.thread.is_alive():
+                return self.send("Stop the bot first (/stop_bot), then send it again." + warn, chat)
+            body = text.strip().split(None, 1)
+            arg = body[1].strip() if len(body) > 1 else ""
+            c = creds()
+            if cmd == "/login":
+                ps = arg.split(None, 1)
+                if len(ps) != 2 or "@" not in ps[0]:
+                    return self.send("Format: /login EMAIL PASSWORD" + warn, chat)
+                c["email"], c["password"] = ps[0], ps[1].strip()
+                c.pop("ssid_demo", None)
+            else:
+                if len(arg) < 20:
+                    return self.send("Format: /ssid SESSION_STRING" + warn, chat)
+                c["ssid_demo"] = arg
+            save_creds(c)
+            return self.send("saved" + warn, chat)
+        elif cmd == "/logout":
+            if w.thread and w.thread.is_alive():
+                w.stop()
+            wipe_creds()
+            self.send("Login wiped from this machine.", chat)
+        elif cmd in ("/help", "/start"):
+            self.send("/login EMAIL PASSWORD, /ssid SESSION, /logout\n/status /trades /balance /start_bot /stop_bot /mode /mode demo /mode real", chat)
         elif cmd == "/status":
             n, pnl = w.today_stats()
             self.send(f"mode {w.mode}, running {w.st.get('running')}\nall: {summary(w.mode)}\ntoday: {n} trades, pnl {pnl:+.2f}", chat)
@@ -399,7 +463,7 @@ class Telegram:
                     off = u["update_id"] + 1
                     m = u.get("message") or {}
                     if m.get("text"):
-                        self.handle(m["chat"]["id"], m["text"])
+                        self.handle(m["chat"]["id"], m["text"], m.get("message_id"))
             except KeyboardInterrupt:
                 self.worker.stop()
                 return
