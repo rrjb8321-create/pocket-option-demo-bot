@@ -1,3 +1,6 @@
 .env
+.creds.json
+state.json
 trades.jsonl
 venv/
+__pycache__/
