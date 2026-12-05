@@ -27,7 +27,11 @@ def load_env():
 
 load_env()
 E = os.environ.get
-CREDS = os.path.join(BASE, ".creds.json")   # local only, chmod 600, written by /login and /ssid
+CREDS = os.path.join(BASE, ".creds.json")   # local only, chmod 600: legacy manual session string only
+SESSION = os.path.join(BASE, "po_session.json")  # local only, chmod 600: browser cookies + demo session
+LOGIN_URL = "https://pocketoption.com/en/login/"
+CABINET_URL = "https://pocketoption.com/en/cabinet/"
+_LOGIN_LOCK = threading.Lock()
 
 
 def creds():
@@ -48,6 +52,26 @@ def wipe_creds():
         pass
     for k in ("PO_EMAIL", "PO_PASSWORD", "PO_SSID_DEMO", "PO_SSID_REAL"):
         os.environ.pop(k, None)
+
+
+def scrub_legacy_creds():
+    """Older versions stored the email and password in .creds.json. Drop them; only a
+    manually pasted session string is allowed to stay there."""
+    c = creds()
+    if not c:
+        return
+    dropped = [k for k in ("email", "password") if k in c]
+    for k in dropped:
+        c.pop(k, None)
+    if not dropped:
+        return
+    if c:
+        save_creds(c)
+    else:
+        try:
+            os.remove(CREDS)
+        except FileNotFoundError:
+            pass
 
 
 def cred(key, envkey):
@@ -146,48 +170,284 @@ def signal(candles):
 
 
 # ---------------- Pocket Option session ----------------
-def browser_login(demo):
-    """Log in with a real browser and return the SSID frame. Reads .env only."""
+# The login is done BY HAND in a visible browser on his own machine. The bot never asks
+# for, reads, prints, logs or sends the password or the session string. The only place
+# the session lives is po_session.json on that machine (chmod 600, gitignored).
+def session_read():
+    d = read_json(SESSION, {})
+    return d if isinstance(d, dict) else {}
+
+
+def session_write(d):
+    out = dict(d)
+    out["saved_at"] = datetime.now(timezone.utc).isoformat()
+    fd = os.open(SESSION, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(out, f)
+    try:
+        os.chmod(SESSION, 0o600)
+    except Exception:
+        pass
+    return out
+
+
+def session_wipe():
+    try:
+        os.remove(SESSION)
+    except FileNotFoundError:
+        pass
+
+
+def session_info():
+    d = session_read()
+    if not d.get("uid") or not d.get("demo_session"):
+        return None
+    return d
+
+
+def session_ssid():
+    """Demo SSID frame built from the local session file. Never printed, logged or sent."""
+    d = session_info()
+    if not d:
+        return ""
+    return '42["auth",{"session":"%s","isDemo":1,"uid":%d,"platform":2}]' % (d["demo_session"], int(d["uid"]))
+
+
+def _playwright():
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
-        raise RuntimeError("playwright is not installed. Use /ssid instead (see README_AR.txt)")
-    email, pw = cred("email", "PO_EMAIL"), cred("password", "PO_PASSWORD")
-    if not email or not pw:
-        raise RuntimeError("No login saved. Send /login EMAIL PASSWORD (or /ssid SESSION) to the bot")
+        raise RuntimeError("playwright مش متثبت على الجهاز ده. شوف خطوة المتصفح في README_AR.txt")
+    return sync_playwright
+
+
+def _launch_args():
+    if os.name == "nt":
+        return []
+    # proot/Termux: no user namespaces (--no-sandbox) and a small /dev/shm (--disable-dev-shm-usage)
+    return ["--no-sandbox", "--disable-dev-shm-usage"]
+
+
+def _read_appdata(pg):
+    return pg.evaluate("""() => ({uid: (window.AppData && window.AppData.uid) || 0,
+                                  demo: (window.AppData && window.AppData.demoSessionId) || ""})""")
+
+
+def _open_browser(p, headless, state=None):
+    """Give back (browser, context, we_own_it).
+
+    1. PO_CDP_URL: drive a Chromium that is ALREADY running. This is the Android/Termux
+       path: Termux's own chromium is started by hand with --remote-debugging-port and
+       watched over VNC or Termux:X11; the bot only talks to it.
+    2. PO_CHROMIUM_PATH: launch that exact binary (e.g. /usr/bin/chromium in Debian).
+    3. Real Chrome on the machine, then Playwright's own Chromium (desktop only)."""
+    cdp = E("PO_CDP_URL", "").strip()
+    if cdp:
+        try:
+            b = p.chromium.connect_over_cdp(cdp, timeout=20000)
+        except Exception as e:
+            raise RuntimeError("مقدرتش أوصل للمتصفح على %s. شغّله الأول (شوف README_AR.txt). (%s)"
+                               % (cdp, str(e).splitlines()[0]))
+        ctx = b.contexts[0] if b.contexts else b.new_context()
+        if state and state.get("cookies"):
+            try:
+                ctx.add_cookies(state["cookies"])
+            except Exception:
+                pass
+        return b, ctx, False
+    args = _launch_args()
+    exe = E("PO_CHROMIUM_PATH", "").strip()
+    if not headless and os.name != "nt" and not E("DISPLAY", "").strip():
+        raise RuntimeError("مفيش شاشة (DISPLAY). شغّل VNC الأول: vncserver :1 وبعدها export DISPLAY=:1 (شوف README_AR.txt).")
+    if exe:
+        b = p.chromium.launch(headless=headless, executable_path=exe, args=args)
+    else:
+        try:
+            b = p.chromium.launch(headless=headless, channel="chrome", args=args)
+        except Exception:
+            b = p.chromium.launch(headless=headless, args=args)
+    ctx = b.new_context(storage_state=state) if state else b.new_context()
+    return b, ctx, True
+
+
+def _captcha_visible(pg):
+    """Look for a challenge on the page. We only ever report it and wait; nothing is bypassed."""
+    for sel in ("iframe[src*='recaptcha']", "iframe[src*='hcaptcha']", "iframe[src*='captcha']",
+                "input[name*='captcha']", "img[src*='captcha']", "#captcha"):
+        try:
+            if pg.query_selector(sel) is not None:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def login_with_credentials(email, password, notify=None, minutes=None):
+    """Sign in with the credentials he typed into the bot UI.
+
+    They live in memory only: never written to disk, never logged, never echoed.
+    Only the browser session is saved (po_session.json, chmod 600).
+    A captcha or code is never bypassed: the bot stops, tells him, and waits."""
+    minutes = int(minutes or E("LOGIN_WAIT_MINUTES", "10"))
+    sync_playwright = _playwright()
+    prev = session_read()
+    old_state = prev.get("storage_state") or None
+    data, state, captcha, told_wait = None, None, False, False
+    start = time.time()
+    end = start + minutes * 60
     with sync_playwright() as p:
         try:
-            b = p.chromium.launch(headless=True)
-        except Exception:
-            raise RuntimeError("Chromium is not available on this machine. Use /ssid instead (see README_AR.txt)")
-        ctx = b.new_context(viewport={"width": 1280, "height": 800})
-        pg = ctx.new_page()
-        pg.goto("https://pocketoption.com/en/login/", timeout=60000)
-        pg.fill("input[name=email]", email)
-        pg.fill("input[name=password]", pw)
-        pg.click("button[type=submit]")
-        pg.wait_for_url("**/cabinet/**", timeout=90000)
-        pg.wait_for_timeout(8000)
-        data = pg.evaluate("""() => ({uid: window.AppData && window.AppData.uid,
-                                       demo: window.AppData && window.AppData.demoSessionId})""")
-        cookies = {c["name"]: c["value"] for c in ctx.cookies()}
-        b.close()
-    uid = int(data.get("uid") or 0)
-    if demo:
-        sess = data.get("demo")
-    else:
-        sess = cookies.get("po_session") or cookies.get("ci_session")
-    if not sess or not uid:
-        raise RuntimeError("could not read session from the site (layout may have changed)")
-    return '42["auth",{"session":"%s","isDemo":%d,"uid":%d,"platform":2}]' % (sess, 1 if demo else 0, uid)
+            b, ctx, own = _open_browser(p, headless=False, state=old_state)
+        except RuntimeError:
+            raise
+        except Exception as e:
+            raise RuntimeError("مقدرتش أفتح متصفح على الجهاز ده. على الموبايل لازم X11 شغال. (%s)"
+                               % str(e).splitlines()[0])
+        try:
+            pg = ctx.new_page()
+            pg.goto(LOGIN_URL, timeout=120000)
+            d = {}
+            try:
+                d = _read_appdata(pg)
+            except Exception:
+                pass
+            if not (d.get("uid") and d.get("demo")):
+                try:
+                    pg.fill("input[name=email]", email, timeout=30000)
+                    pg.fill("input[name=password]", password, timeout=30000)
+                    password = None      # drop the reference right after it is typed
+                    pg.click("button[type=submit]", timeout=30000)
+                except Exception:
+                    raise RuntimeError("مقدرتش ألاقي خانات الدخول (الموقع ممكن يكون غير شكله). "
+                                       "ابعت /manual_login وسجّل بنفسك في المتصفح.")
+            while time.time() < end:
+                try:
+                    d = _read_appdata(pg)
+                except Exception:
+                    raise RuntimeError("المتصفح اتقفل قبل ما الدخول يخلص.")
+                if d.get("uid") and d.get("demo"):
+                    data = d
+                    break
+                if not captcha and _captcha_visible(pg):
+                    captcha = True
+                    if notify:
+                        notify("⚠️ الموقع طلب تحقق (captcha أو كود). حله إنت في نافذة المتصفح وأنا مستني، "
+                               "ومش بحاول أعديه.")
+                elif not told_wait and not captcha and time.time() > start + 75:
+                    told_wait = True
+                    if notify:
+                        notify("لسه بستنى الدخول. لو ظهرلك تحقق أو كود في المتصفح، حله هناك وأنا هكمل لوحدي.")
+                time.sleep(2)
+            if not data:
+                raise RuntimeError("مقدرتش أدخل خلال %d دقيقة. اتأكد من الإيميل والباسورد، "
+                                   "أو ابعت /manual_login وسجّل بنفسك في المتصفح." % minutes)
+            pg.wait_for_timeout(3000)
+            state = ctx.storage_state()
+        finally:
+            try:
+                b.close()
+            except Exception:
+                pass
+    session_write({"uid": int(data["uid"]), "demo_session": data["demo"], "storage_state": state})
+    return {"uid": int(data["uid"])}
+
+
+def interactive_login(minutes=None):
+    """Open a VISIBLE browser on this machine and let him log in himself.
+    When the account page is reached, the browser session is saved to SESSION and reused.
+    Returns {'uid': int} only; the password is never seen by this code."""
+    minutes = int(minutes or E("LOGIN_WAIT_MINUTES", "10"))
+    if not _LOGIN_LOCK.acquire(blocking=False):
+        raise RuntimeError("في عملية دخول شغالة بالفعل. استنى لحد ما تخلص.")
+    try:
+        sync_playwright = _playwright()
+        prev = session_read()
+        old_state = prev.get("storage_state") or None
+        data, state = None, None
+        with sync_playwright() as p:
+            try:
+                b, ctx, own = _open_browser(p, headless=False, state=old_state)
+            except RuntimeError:
+                raise
+            except Exception as e:
+                raise RuntimeError("مقدرتش أفتح متصفح مرئي على الجهاز ده. على الموبايل لازم X11 شغال. (%s)"
+                                   % str(e).splitlines()[0])
+            try:
+                pg = ctx.new_page()
+                pg.goto(LOGIN_URL, timeout=120000)
+                end = time.time() + minutes * 60
+                while time.time() < end:
+                    try:
+                        d = _read_appdata(pg)
+                    except Exception:
+                        raise RuntimeError("المتصفح اتقفل قبل ما الدخول يخلص.")
+                    if d.get("uid") and d.get("demo"):
+                        data = d
+                        break
+                    time.sleep(2)
+                if not data:
+                    raise RuntimeError("استنيت %d دقيقة ومحصلش دخول. اضغط الزرار تاني." % minutes)
+                pg.wait_for_timeout(3000)
+                state = ctx.storage_state()
+            finally:
+                try:
+                    b.close()
+                except Exception:
+                    pass
+        session_write({"uid": int(data["uid"]), "demo_session": data["demo"], "storage_state": state})
+        return {"uid": int(data["uid"])}
+    finally:
+        _LOGIN_LOCK.release()
+
+
+def refresh_session(timeout_s=45):
+    """Re-read the demo session using the saved cookies only: no password, nothing typed."""
+    sync_playwright = _playwright()
+    prev = session_read()
+    if not prev.get("storage_state"):
+        raise RuntimeError("مفيش جلسة محفوظة. اضغط «🔐 تسجيل الدخول» الأول.")
+    data, state = None, None
+    with sync_playwright() as p:
+        b, ctx, own = _open_browser(p, headless=True, state=prev["storage_state"])
+        try:
+            pg = ctx.new_page()
+            pg.goto(CABINET_URL, timeout=90000)
+            end = time.time() + timeout_s
+            while time.time() < end:
+                try:
+                    d = _read_appdata(pg)
+                except Exception:
+                    break
+                if d.get("uid") and d.get("demo"):
+                    data = d
+                    break
+                time.sleep(2)
+            state = ctx.storage_state()
+        finally:
+            try:
+                b.close()
+            except Exception:
+                pass
+    if not data:
+        raise RuntimeError("الجلسة القديمة انتهت. اضغط «🔐 تسجيل الدخول» وسجّل دخولك تاني.")
+    session_write({"uid": int(data["uid"]), "demo_session": data["demo"], "storage_state": state})
+    return {"uid": int(data["uid"])}
 
 
 def connect(mode):
     from BinaryOptionsToolsV2 import PocketOption
     demo = mode == "demo"
-    ssid = cred("ssid_demo", "PO_SSID_DEMO") if demo else cred("ssid_real", "PO_SSID_REAL")
-    if not ssid:
-        ssid = browser_login(demo)
+    if demo:
+        ssid = session_ssid() or cred("ssid_demo", "PO_SSID_DEMO")
+        if not ssid and session_read().get("storage_state"):
+            refresh_session()
+            ssid = session_ssid()
+        if not ssid:
+            raise RuntimeError("مفيش جلسة محفوظة. اضغط «🔐 تسجيل الدخول» من القائمة وسجّل دخولك بنفسك.")
+    else:
+        ssid = cred("ssid_real", "PO_SSID_REAL")
+        if not ssid:
+            raise RuntimeError("الوضع الحقيقي مقفول: مفيش جلسة حقيقية محفوظة.")
     cl = PocketOption(ssid)
     if demo and not cl.is_demo():
         cl.close()
@@ -385,7 +645,7 @@ def kb_main():
     return [[btn("▶️ تشغيل", "start"), btn("⏹ إيقاف", "stop")],
             [btn("📊 الحالة", "status"), btn("💰 الرصيد", "balance")],
             [btn("📈 اختيار الأصل", "assets"), btn("🧾 آخر الصفقات", "trades")],
-            [btn("⚙️ الإعدادات", "settings")]]
+            [btn("🔐 تسجيل الدخول", "login"), btn("⚙️ الإعدادات", "settings")]]
 
 
 def kb_assets(sel):
@@ -399,6 +659,13 @@ def kb_settings():
             [btn("⏱ مدة الصفقة", "set:expiry")],
             [btn("🎯 عتبة الإشارة", "set:thresh")],
             [btn("🔀 الوضع: تجريبي / حقيقي", "mode_menu")],
+            [btn("🔐 حالة الدخول", "login_status"), btn("🌐 دخول يدوي", "login_manual")],
+            [btn("🚪 مسح الجلسة", "logout_ask")],
+            [btn("🔙 رجوع", "menu")]]
+
+
+def kb_logout_ask():
+    return [[btn("نعم، امسح الجلسة", "logout_yes")],
             [btn("🔙 رجوع", "menu")]]
 
 
@@ -411,6 +678,8 @@ class Telegram:
     def __init__(self):
         self.api = f"https://api.telegram.org/bot{TG_TOKEN}/"
         self.st = read_json(STATE, {})
+        self._pending = {}   # the email between the two login steps: memory only, never on disk
+        scrub_legacy_creds()
         self.worker = Worker(self.send)
 
     def call(self, m, **kw):
@@ -456,6 +725,7 @@ class Telegram:
         running = "شغال 🟢" if w.st.get("running") else "واقف 🔴"
         return ("🤖 بوت Pocket Option\n"
                 f"الوضع: {ar_mode(w.mode)} | الحالة: {running}\n"
+                f"الدخول: {'محفوظ ✅' if session_info() else 'مش مسجل ❌'}\n"
                 f"الأصول: {', '.join(assets())}\n"
                 f"النهارده: {n} صفقة، صافي {pnl:+.2f}")
 
@@ -529,6 +799,32 @@ class Telegram:
             self.edit(chat, mid, self.trades_text(), kb_main())
         elif data == "settings":
             self.edit(chat, mid, self.settings_text(), kb_settings())
+        elif data == "login":
+            if w.thread and w.thread.is_alive():
+                self.edit(chat, mid, "وقّف البوت الأول (زرار ⏹ إيقاف) وبعدين سجّل الدخول.", kb_main())
+            else:
+                self.ask_login(chat, mid)
+        elif data == "login_manual":
+            if w.thread and w.thread.is_alive():
+                self.edit(chat, mid, "وقّف البوت الأول الأول.", kb_main())
+            else:
+                self.start_manual_login(chat)
+        elif data == "login_status":
+            d = session_info()
+            if d:
+                when = str(d.get("saved_at", ""))[:16].replace("T", " ")
+                self.edit(chat, mid, f"🔐 الدخول: محفوظ ✅\nاتحفظ: {when}\nالملف: po_session.json (على الجهاز ده بس)", kb_settings())
+            else:
+                self.edit(chat, mid, "🔐 مفيش جلسة محفوظة.\nاضغط «🔐 تسجيل الدخول» من القائمة الرئيسية.", kb_settings())
+        elif data == "logout_ask":
+            self.edit(chat, mid, "متأكد إنك عايز تمسح الجلسة من الجهاز؟", kb_logout_ask())
+        elif data == "logout_yes":
+            if w.thread and w.thread.is_alive():
+                self.edit(chat, mid, "وقّف البوت الأول الأول.", kb_main())
+            else:
+                session_wipe()
+                wipe_creds()
+                self.edit(chat, mid, "اتمسحت الجلسة 🚪\nهتحتاج تسجّل دخول تاني قبل التشغيل.", kb_main())
         elif data == "mode_menu":
             self.edit(chat, mid, "🔀 اختار الوضع:", kb_mode())
         elif data == "mode_demo":
@@ -558,6 +854,68 @@ class Telegram:
             write_state(s)
             self.edit(chat, mid, self.settings_text(), kb_settings())
 
+    def ask_login(self, chat, mid=None):
+        s = read_json(STATE, {})
+        s["login_step"] = "email"
+        write_state(s)
+        self._pending = {}
+        txt = ("🔐 تسجيل الدخول\n\n"
+               "ابعتلي إيميل حساب Pocket Option في رسالة لوحدها، وبعدها هطلب منك الباسورد في رسالة لوحدها.\n\n"
+               "الرسالتين بيتشالوا من الشات فورًا بعد القراءة، والباسورد بيستخدم مرة واحدة في المتصفح على جهازك، "
+               "ومش بيتحفظ في أي ملف ولا في أي سجل.\n"
+               "لو مش مرتاح تبعت الباسورد هنا، ابعت /cancel واستخدم «🌐 دخول يدوي» وتكتبه في المتصفح بس.\n"
+               "تلغي؟ ابعت /cancel")
+        if mid:
+            self.edit(chat, mid, txt, kb_main())
+        else:
+            self.send(txt, chat, kb_main())
+
+    def ask_password(self, chat):
+        s = read_json(STATE, {})
+        s["login_step"] = "password"
+        write_state(s)
+        self.send("تمام، وصل الإيميل.\n\n"
+                  "دلوقتي ابعت الباسورد في رسالة لوحدها. هتتشال فورًا من الشات، وتستخدم مرة واحدة بس في المتصفح، "
+                  "ومش بتتحفظ على الجهاز ولا في أي سجل.", chat)
+
+    def start_login(self, chat, email, password, warn=""):
+        self.send("بفتح متصفح على جهازك وبسجّل الدخول... استنى شوية." + warn, chat)
+
+        def job(pw=password, em=email):
+            try:
+                login_with_credentials(em, pw, notify=lambda t: self.send(t, chat))
+            except Exception as e:
+                self.send("❌ " + str(e), chat)
+                return
+            finally:
+                del pw
+            self.send("✅ دخلت الحساب التجريبي. الجلسة اتحفظت على جهازك بس (po_session.json).", chat)
+            try:
+                cl = connect("demo")
+                bal = cl.balance()
+                cl.close()
+                self.send(f"✅ الرصيد التجريبي: {bal}", chat)
+            except Exception as e:
+                self.send(f"دخلت، بس مقدرتش أتأكد من الرصيد: {e}", chat)
+            if not (self.worker.thread and self.worker.thread.is_alive()) and self.worker.mode == "demo":
+                if self.worker.start():
+                    self.send("▶️ شغّلت البوت على الديمو. كل صفقة هتتسجل وتوصلك هنا.", chat)
+
+        threading.Thread(target=job, daemon=True).start()
+
+    def start_manual_login(self, chat, warn=""):
+        self.send("🌐 هفتح متصفح على جهازك دلوقتي. سجّل دخولك بنفسك هناك، وأنا هستنى وأحفظ الجلسة أول ما توصل للحساب."
+                  + warn, chat)
+
+        def job():
+            try:
+                interactive_login()
+                self.send("✅ الجلسة اتحفظت على جهازك.", chat)
+            except Exception as e:
+                self.send("❌ " + str(e), chat)
+
+        threading.Thread(target=job, daemon=True).start()
+
     def handle(self, chat, text, mid=None):
         owner = read_json(STATE, {}).get("chat_id")
         parts = text.strip().split()
@@ -574,39 +932,79 @@ class Telegram:
         if chat != owner:
             return
         w = self.worker
-        if cmd in ("/login", "/ssid"):
-            # delete the message first, never log or echo the values
+        # two-step login: the next plain message is the email, then the password
+        step = read_json(STATE, {}).get("login_step")
+        if step and not text.strip().startswith("/"):
+            gone = self.delete_msg(chat, mid) if mid else False
+            warn = "" if gone else "\n⚠️ مقدرتش أمسح رسالتك، امسحها إنت فورًا."
+            if step == "email":
+                email = text.strip()
+                if "@" not in email or " " in email or len(email) > 120:
+                    return self.send("ده مش إيميل صح. ابعت الإيميل تاني في رسالة لوحدها، أو /cancel." + warn, chat)
+                self._pending = {"email": email}
+                return self.ask_password(chat)
+            pw = text.strip()
+            email = (self._pending or {}).get("email")
+            self._pending = {}
+            s = read_json(STATE, {})
+            s.pop("login_step", None)
+            write_state(s)
+            if not email or len(pw) < 4:
+                return self.send("معلش، ابدأ تاني من زرار 🔐 تسجيل الدخول." + warn, chat)
+            if w.thread and w.thread.is_alive():
+                return self.send("وقّف البوت الأول (⏹ إيقاف) وبعدين سجّل الدخول." + warn, chat)
+            self.start_login(chat, email, pw, warn)
+            pw = None
+            return
+        if cmd == "/login":
+            gone = self.delete_msg(chat, mid) if mid else False
+            warn = "" if gone else "\nتحذير: مقدرتش أمسح رسالتك. امسحها إنت بنفسك فورًا."
+            if len(text.strip().split(None, 1)) > 1:
+                return self.send("مش بستقبل إيميل وباسورد في نفس الرسالة. ابعت /login لوحده وأنا هطلبهم واحد واحد." + warn, chat)
+            if w.thread and w.thread.is_alive():
+                return self.send("وقّف البوت الأول (زرار ⏹ إيقاف)، وبعدين ابعت /login تاني." + warn, chat)
+            return self.ask_login(chat)
+        elif cmd == "/manual_login":
             gone = self.delete_msg(chat, mid) if mid else False
             warn = "" if gone else "\nتحذير: مقدرتش أمسح رسالتك. امسحها إنت بنفسك فورًا."
             if w.thread and w.thread.is_alive():
                 return self.send("وقّف البوت الأول (زرار ⏹ إيقاف)، وبعدين ابعت تاني." + warn, chat)
+            return self.start_manual_login(chat, warn)
+        elif cmd == "/cancel":
+            s = read_json(STATE, {})
+            s.pop("login_step", None)
+            write_state(s)
+            self._pending = {}
+            self.send("اتلغى. مفيش حاجة اتحفظت.", chat)
+        elif cmd == "/ssid":
+            # last-resort manual session string: deleted at once, kept only in .creds.json
+            gone = self.delete_msg(chat, mid) if mid else False
+            warn = "" if gone else "\nتحذير: مقدرتش أمسح رسالتك. امسحها إنت بنفسك فورًا."
+            if w.thread and w.thread.is_alive():
+                return self.send("وقّف البوت الأول، وبعدين ابعت /ssid تاني." + warn, chat)
             body = text.strip().split(None, 1)
             arg = body[1].strip() if len(body) > 1 else ""
+            if len(arg) < 20:
+                return self.send("الصيغة: /ssid نص_الجلسة (طريقة احتياطية بس)" + warn, chat)
             c = creds()
-            if cmd == "/login":
-                ps = arg.split(None, 1)
-                if len(ps) != 2 or "@" not in ps[0]:
-                    return self.send("الصيغة: /login EMAIL PASSWORD" + warn, chat)
-                c["email"], c["password"] = ps[0], ps[1].strip()
-                c.pop("ssid_demo", None)
-            else:
-                if len(arg) < 20:
-                    return self.send("الصيغة: /ssid SESSION_STRING" + warn, chat)
-                c["ssid_demo"] = arg
+            c["ssid_demo"] = arg
             save_creds(c)
             return self.send("saved" + warn, chat)
         elif cmd == "/logout":
             if w.thread and w.thread.is_alive():
                 w.stop()
+            session_wipe()
             wipe_creds()
-            self.send("اتمسح الدخول من الجهاز ده.", chat)
+            self.send("اتمسحت الجلسة والدخول من الجهاز ده.", chat)
         elif cmd in ("/menu", "/start") or text.strip() in ("القائمة", "قائمة"):
             self.send(self.menu_text(), chat, kb_main())
         elif cmd == "/help":
             self.send("القائمة بالأزرار: /menu\n"
-                      "/login EMAIL PASSWORD — حفظ الإيميل والباسورد (الرسالة بتتمسح فورًا)\n"
-                      "/ssid SESSION — حفظ الجلسة يدويًا\n"
-                      "/logout — مسح الدخول\n"
+                      "/login — تسجيل الدخول خطوتين (إيميل، وبعدها باسورد) والبوت يدخل بنفسه\n"
+                      "/manual_login — يفتح متصفح وتدخل إنت بنفسك\n"
+                      "/cancel — تلغي تسجيل الدخول\n"
+                      "/ssid — طريقة احتياطية: حفظ جلسة يدويًا\n"
+                      "/logout — مسح الجلسة من الجهاز\n"
                       "/status /trades /balance /start_bot /stop_bot /mode demo", chat)
         elif cmd == "/status":
             self.send(self.status_text(), chat)
@@ -686,6 +1084,24 @@ if __name__ == "__main__":
         selftest()
     elif cmd == "status":
         print(summary())
+        print("login:", "saved on this machine" if session_info() else "not saved")
+    elif cmd == "login":
+        # typed at the terminal prompt, not echoed, never stored
+        import getpass
+        email = sys.argv[2] if len(sys.argv) > 2 else input("Pocket Option email: ").strip()
+        pw = getpass.getpass("Password (not shown, not saved): ")
+        r = login_with_credentials(email, pw, notify=print)
+        pw = None
+        print("session saved for uid", r["uid"], "->", SESSION)
+    elif cmd == "manual_login":
+        r = interactive_login()
+        print("session saved for uid", r["uid"], "->", SESSION)
+    elif cmd == "refresh":
+        print("refreshed uid", refresh_session()["uid"])
+    elif cmd == "logout":
+        session_wipe()
+        wipe_creds()
+        print("session and saved login cleared")
     else:
         if not TG_TOKEN:
             sys.exit("TELEGRAM_BOT_TOKEN missing in .env")
