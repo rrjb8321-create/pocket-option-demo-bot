@@ -1,6 +1,7 @@
 .env
 .creds.json
 po_session.json
+chrome_profile/
 state.json
 trades.jsonl
 venv/
