@@ -4,7 +4,7 @@
 Honest note: backtests on real FX data showed ~50-51% accuracy, below the
 ~53-54% needed to break even. Expect losses over time. Use demo first.
 """
-import json, math, os, sys, threading, time, traceback, urllib.parse, urllib.request
+import json, math, os, sys, threading, time, traceback, urllib.error, urllib.parse, urllib.request
 from datetime import datetime, timezone
 import numpy as np
 
@@ -252,6 +252,77 @@ def _read_appdata(pg):
                                   demo: (window.AppData && window.AppData.demoSessionId) || ""})""")
 
 
+NET_ERRORS = {
+    "ERR_NAME_NOT_RESOLVED": "اسم الموقع مش بيتحل من الشبكة دي (DNS)",
+    "ERR_NAME_RESOLUTION_FAILED": "اسم الموقع مش بيتحل من الشبكة دي (DNS)",
+    "ERR_CONNECTION_RESET": "الاتصال اتقطع في النص",
+    "ERR_CONNECTION_REFUSED": "السيرفر رفض الاتصال",
+    "ERR_CONNECTION_TIMED_OUT": "الاتصال مش بيرد خالص",
+    "ERR_TIMED_OUT": "الاتصال مش بيرد خالص",
+    "ERR_BLOCKED_BY_CLIENT": "الطلب اتمنع",
+    "ERR_TUNNEL_CONNECTION_FAILED": "مشكلة في الشبكة أو البروكسي",
+    "ERR_ADDRESS_UNREACHABLE": "العنوان مش متاح من الشبكة دي",
+}
+
+
+def reachability(timeout=15):
+    """Is pocketoption.com answering at all from this network? Plain answer, no traceback."""
+    host = urllib.parse.urlparse(LOGIN_URL).netloc or "pocketoption.com"
+    req = urllib.request.Request("https://%s/" % host, method="GET",
+                                 headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return {"ok": True, "status": getattr(r, "status", 200), "detail": ""}
+    except urllib.error.HTTPError as e:
+        # the server answered, even if it answered with an error: the network is fine
+        return {"ok": True, "status": e.code, "detail": "HTTP %s" % e.code}
+    except urllib.error.URLError as e:
+        return {"ok": False, "status": 0, "detail": str(e.reason)[:160]}
+    except Exception as e:
+        return {"ok": False, "status": 0, "detail": str(e)[:160]}
+
+
+def check_reachable(notify=None):
+    r = reachability()
+    if r["ok"]:
+        if notify:
+            notify("الموقع بيرد على الشبكة دي (كود %s)." % r["status"])
+        return r
+    raise RuntimeError(
+        "الموقع مش واصل من الشبكة اللي عليها الجهاز ده خالص (%s). "
+        "ده مش بطء ومش مشكلة في البوت: يبدو إن pocketoption.com محجوب أو الشبكة بتمنعه. "
+        "البوت مش بيحاول يلتف على حجب. جرب شبكة تانية أو VPN من عندك إنت، "
+        "أو استخدم المنصة من جهاز تاني." % r["detail"])
+
+
+def _goto(pg, url, notify=None, tries=2, timeout=90000):
+    """Open a page without waiting for every third-party resource, with one retry.
+    Slow is not failure; unreachable is said plainly."""
+    last = ""
+    for i in range(1, tries + 1):
+        if notify:
+            notify("بحاول أفتح صفحة الدخول (محاولة %d من %d)..." % (i, tries))
+        try:
+            pg.goto(url, wait_until="domcontentloaded", timeout=timeout)
+            return True
+        except Exception as e:
+            msg = str(e)
+            last = msg.splitlines()[0][:200]
+            for code, plain in NET_ERRORS.items():
+                if code in msg:
+                    raise RuntimeError(
+                        "المتصفح مش قادر يوصل للموقع: %s. ده حجب أو مشكلة شبكة من عندك، "
+                        "مش مشكلة في البوت. مش هحاول ألتف على الحجب." % plain)
+            if "Timeout" in msg or "timeout" in msg:
+                if notify:
+                    notify("الصفحة بطيئة في المحاولة %d. بجرب تاني..." % i)
+                continue
+            raise RuntimeError("مش قادر أفتح صفحة الدخول: %s" % last)
+    raise RuntimeError(
+        "الصفحة مفتحتش بعد محاولتين (الموقع بيرد بس بطيء جداً من الشبكة دي). "
+        "جرب تاني بعد شوية، أو ابعت /manual_login عشان تفتح متصفح عادي.")
+
+
 def _persistent(p, headless):
     """Real user-data dir: the profile, cookies and fingerprint survive between runs.
     Headed unless asked otherwise, with the automation tells removed."""
@@ -315,6 +386,7 @@ def login_with_credentials(email, password, notify=None, minutes=None):
     Only the browser profile and po_session.json stay on this machine.
     A captcha or code is never bypassed: the bot stops, tells him, and waits."""
     minutes = int(minutes or E("LOGIN_WAIT_MINUTES", "10"))
+    check_reachable(notify)
     sync_playwright = _playwright()
     prev = session_read()
     old_state = prev.get("storage_state") or None
@@ -330,7 +402,7 @@ def login_with_credentials(email, password, notify=None, minutes=None):
             raise RuntimeError("مقدرتش أفتح متصفح على الجهاز ده. على الموبايل لازم X11 شغال. (%s)"
                                % str(e).splitlines()[0])
         try:
-            pg.goto(LOGIN_URL, timeout=120000)
+            _goto(pg, LOGIN_URL, notify)
             d = {}
             try:
                 d = _read_appdata(pg)
@@ -386,6 +458,7 @@ def manual_login_plain(minutes=None, notify=None):
         raise RuntimeError("في عملية دخول شغالة بالفعل. استنى لحد ما تخلص.")
     try:
         import subprocess
+        check_reachable(notify)
         exe = E("PO_CHROMIUM_PATH", "").strip()
         if not exe:
             sync_playwright = _playwright()
@@ -425,7 +498,7 @@ def refresh_session(timeout_s=60):
     with sync_playwright() as p:
         ctx, pg, close = _session_page(p, headless=True, state=prev.get("storage_state"))
         try:
-            pg.goto(CABINET_URL, timeout=90000)
+            _goto(pg, CABINET_URL, None, timeout=60000)
             end = time.time() + timeout_s
             while time.time() < end:
                 try:
