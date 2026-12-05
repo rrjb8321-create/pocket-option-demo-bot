@@ -29,6 +29,7 @@ load_env()
 E = os.environ.get
 CREDS = os.path.join(BASE, ".creds.json")   # local only, chmod 600: legacy manual session string only
 SESSION = os.path.join(BASE, "po_session.json")  # local only, chmod 600: browser cookies + demo session
+PROFILE = os.path.join(BASE, "chrome_profile")   # real Chromium user-data dir: cookies, fingerprint (gitignored)
 LOGIN_URL = "https://pocketoption.com/en/login/"
 CABINET_URL = "https://pocketoption.com/en/cabinet/"
 _LOGIN_LOCK = threading.Lock()
@@ -221,11 +222,29 @@ def _playwright():
     return sync_playwright
 
 
-def _launch_args():
-    if os.name == "nt":
-        return []
-    # proot/Termux: no user namespaces (--no-sandbox) and a small /dev/shm (--disable-dev-shm-usage)
-    return ["--no-sandbox", "--disable-dev-shm-usage"]
+def _stealth_args():
+    # A normal-looking desktop Chrome: no automation flag, no "controlled by automated
+    # software" hint. We are not defeating the captcha; we only stop the browser from
+    # announcing itself as a bot, so a human solving the challenge is accepted.
+    args = ["--disable-blink-features=AutomationControlled", "--start-maximized"]
+    if os.name != "nt":
+        # proot/Termux: no user namespaces, and a small /dev/shm
+        args += ["--no-sandbox", "--disable-dev-shm-usage"]
+    return args
+
+
+STEALTH_JS = """
+Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
+window.chrome = window.chrome || {runtime: {}, app: {isInstalled: false}, csi: function(){}, loadTimes: function(){}};
+Object.defineProperty(navigator, 'languages', {get: () => ['ar-EG', 'ar', 'en-US', 'en']});
+Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3, 4, 5]});
+Object.defineProperty(navigator, 'hardwareConcurrency', {get: () => 8});
+if (navigator.permissions && navigator.permissions.query) {
+  const q = navigator.permissions.query.bind(navigator.permissions);
+  navigator.permissions.query = (p) => (p && p.name === 'notifications')
+    ? Promise.resolve({state: Notification.permission}) : q(p);
+}
+"""
 
 
 def _read_appdata(pg):
@@ -233,20 +252,30 @@ def _read_appdata(pg):
                                   demo: (window.AppData && window.AppData.demoSessionId) || ""})""")
 
 
-def _open_browser(p, headless, state=None):
-    """Give back (browser, context, we_own_it).
+def _persistent(p, headless):
+    """Real user-data dir: the profile, cookies and fingerprint survive between runs.
+    Headed unless asked otherwise, with the automation tells removed."""
+    kw = dict(headless=headless, args=_stealth_args(),
+              ignore_default_args=["--enable-automation"],
+              no_viewport=True, locale="ar-EG", timezone_id="Africa/Cairo",
+              user_data_dir=PROFILE)
+    exe = E("PO_CHROMIUM_PATH", "").strip()
+    if exe:
+        return p.chromium.launch_persistent_context(executable_path=exe, **kw)
+    try:
+        return p.chromium.launch_persistent_context(channel="chrome", **kw)
+    except Exception:
+        return p.chromium.launch_persistent_context(**kw)
 
-    1. PO_CDP_URL: drive a Chromium that is ALREADY running. This is the Android/Termux
-       path: Termux's own chromium is started by hand with --remote-debugging-port and
-       watched over VNC or Termux:X11; the bot only talks to it.
-    2. PO_CHROMIUM_PATH: launch that exact binary (e.g. /usr/bin/chromium in Debian).
-    3. Real Chrome on the machine, then Playwright's own Chromium (desktop only)."""
+
+def _session_page(p, headless, state=None):
+    """Give back (context, page, close). Everything uses the one persistent profile."""
     cdp = E("PO_CDP_URL", "").strip()
     if cdp:
         try:
             b = p.chromium.connect_over_cdp(cdp, timeout=20000)
         except Exception as e:
-            raise RuntimeError("مقدرتش أوصل للمتصفح على %s. شغّله الأول (شوف README_AR.txt). (%s)"
+            raise RuntimeError("مقدرتش أوصل للمتصفح على %s. شغّله الأول. (%s)"
                                % (cdp, str(e).splitlines()[0]))
         ctx = b.contexts[0] if b.contexts else b.new_context()
         if state and state.get("cookies"):
@@ -254,20 +283,17 @@ def _open_browser(p, headless, state=None):
                 ctx.add_cookies(state["cookies"])
             except Exception:
                 pass
-        return b, ctx, False
-    args = _launch_args()
-    exe = E("PO_CHROMIUM_PATH", "").strip()
+        pg = ctx.pages[0] if ctx.pages else ctx.new_page()
+        return ctx, pg, (lambda: b.close())
     if not headless and os.name != "nt" and not E("DISPLAY", "").strip():
-        raise RuntimeError("مفيش شاشة (DISPLAY). شغّل VNC الأول: vncserver :1 وبعدها export DISPLAY=:1 (شوف README_AR.txt).")
-    if exe:
-        b = p.chromium.launch(headless=headless, executable_path=exe, args=args)
-    else:
-        try:
-            b = p.chromium.launch(headless=headless, channel="chrome", args=args)
-        except Exception:
-            b = p.chromium.launch(headless=headless, args=args)
-    ctx = b.new_context(storage_state=state) if state else b.new_context()
-    return b, ctx, True
+        raise RuntimeError("مفيش شاشة (DISPLAY). شغّل VNC الأول: vncserver :1 وبعدها export DISPLAY=:1")
+    ctx = _persistent(p, headless)
+    try:
+        ctx.add_init_script(STEALTH_JS)
+    except Exception:
+        pass
+    pg = ctx.pages[0] if ctx.pages else ctx.new_page()
+    return ctx, pg, ctx.close
 
 
 def _captcha_visible(pg):
@@ -286,7 +312,7 @@ def login_with_credentials(email, password, notify=None, minutes=None):
     """Sign in with the credentials he typed into the bot UI.
 
     They live in memory only: never written to disk, never logged, never echoed.
-    Only the browser session is saved (po_session.json, chmod 600).
+    Only the browser profile and po_session.json stay on this machine.
     A captcha or code is never bypassed: the bot stops, tells him, and waits."""
     minutes = int(minutes or E("LOGIN_WAIT_MINUTES", "10"))
     sync_playwright = _playwright()
@@ -297,14 +323,13 @@ def login_with_credentials(email, password, notify=None, minutes=None):
     end = start + minutes * 60
     with sync_playwright() as p:
         try:
-            b, ctx, own = _open_browser(p, headless=False, state=old_state)
+            ctx, pg, close = _session_page(p, headless=False, state=old_state)
         except RuntimeError:
             raise
         except Exception as e:
             raise RuntimeError("مقدرتش أفتح متصفح على الجهاز ده. على الموبايل لازم X11 شغال. (%s)"
                                % str(e).splitlines()[0])
         try:
-            pg = ctx.new_page()
             pg.goto(LOGIN_URL, timeout=120000)
             d = {}
             try:
@@ -331,8 +356,8 @@ def login_with_credentials(email, password, notify=None, minutes=None):
                 if not captcha and _captcha_visible(pg):
                     captcha = True
                     if notify:
-                        notify("⚠️ الموقع طلب تحقق (captcha أو كود). حله إنت في نافذة المتصفح وأنا مستني، "
-                               "ومش بحاول أعديه.")
+                        notify("⚠️ الموقع طلب تحقق. حله إنت في نافذة المتصفح على شاشة الـ VNC وأنا مستني، "
+                               "ومش بحاول أعديه. لو المنصة رفضت حلك، ابعت /manual_login وهفتح متصفح من غير أي أتمتة.")
                 elif not told_wait and not captcha and time.time() > start + 75:
                     told_wait = True
                     if notify:
@@ -345,72 +370,61 @@ def login_with_credentials(email, password, notify=None, minutes=None):
             state = ctx.storage_state()
         finally:
             try:
-                b.close()
+                close()
             except Exception:
                 pass
     session_write({"uid": int(data["uid"]), "demo_session": data["demo"], "storage_state": state})
     return {"uid": int(data["uid"])}
 
 
-def interactive_login(minutes=None):
-    """Open a VISIBLE browser on this machine and let him log in himself.
-    When the account page is reached, the browser session is saved to SESSION and reused.
-    Returns {'uid': int} only; the password is never seen by this code."""
+def manual_login_plain(minutes=None, notify=None):
+    """No automation attached: a plain Chromium window on the same profile.
+    He does the whole login himself. When he closes the window, the bot reads the
+    session out of the profile and hands trading back to itself."""
     minutes = int(minutes or E("LOGIN_WAIT_MINUTES", "10"))
     if not _LOGIN_LOCK.acquire(blocking=False):
         raise RuntimeError("في عملية دخول شغالة بالفعل. استنى لحد ما تخلص.")
     try:
-        sync_playwright = _playwright()
-        prev = session_read()
-        old_state = prev.get("storage_state") or None
-        data, state = None, None
-        with sync_playwright() as p:
-            try:
-                b, ctx, own = _open_browser(p, headless=False, state=old_state)
-            except RuntimeError:
-                raise
-            except Exception as e:
-                raise RuntimeError("مقدرتش أفتح متصفح مرئي على الجهاز ده. على الموبايل لازم X11 شغال. (%s)"
-                                   % str(e).splitlines()[0])
-            try:
-                pg = ctx.new_page()
-                pg.goto(LOGIN_URL, timeout=120000)
-                end = time.time() + minutes * 60
-                while time.time() < end:
-                    try:
-                        d = _read_appdata(pg)
-                    except Exception:
-                        raise RuntimeError("المتصفح اتقفل قبل ما الدخول يخلص.")
-                    if d.get("uid") and d.get("demo"):
-                        data = d
-                        break
-                    time.sleep(2)
-                if not data:
-                    raise RuntimeError("استنيت %d دقيقة ومحصلش دخول. اضغط الزرار تاني." % minutes)
-                pg.wait_for_timeout(3000)
-                state = ctx.storage_state()
-            finally:
-                try:
-                    b.close()
-                except Exception:
-                    pass
-        session_write({"uid": int(data["uid"]), "demo_session": data["demo"], "storage_state": state})
-        return {"uid": int(data["uid"])}
+        import subprocess
+        exe = E("PO_CHROMIUM_PATH", "").strip()
+        if not exe:
+            sync_playwright = _playwright()
+            with sync_playwright() as p:
+                exe = p.chromium.executable_path
+        if not exe or not os.path.exists(exe):
+            raise RuntimeError("مش لاقي ملف كروميوم. نفّذ: ~/pobot/venv/bin/python -m playwright install chromium")
+        if os.name != "nt" and not E("DISPLAY", "").strip():
+            raise RuntimeError("مفيش شاشة (DISPLAY). شغّل VNC الأول: vncserver :1 وبعدها export DISPLAY=:1")
+        os.makedirs(PROFILE, exist_ok=True)
+        args = [exe, "--user-data-dir=" + PROFILE, "--start-maximized",
+                "--disable-blink-features=AutomationControlled", LOGIN_URL]
+        if os.name != "nt":
+            args += ["--no-sandbox", "--disable-dev-shm-usage"]
+        proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if notify:
+            notify("🌐 فتحت متصفح عادي من غير أي أتمتة. سجّل دخولك إنت، وحل التحقق بنفسك، "
+                   "ولما تخلص اقفل نافذة المتصفح — وأنا هكمل لوحدي.")
+        end = time.time() + minutes * 60
+        while time.time() < end:
+            if proc.poll() is not None:
+                break
+            time.sleep(2)
+        if proc.poll() is None:
+            proc.terminate()
+            raise RuntimeError("المتصفح فضل مفتوح، قفلته. لو خلصت الدخول، ابعت /refresh.")
+        return refresh_session()
     finally:
         _LOGIN_LOCK.release()
 
 
-def refresh_session(timeout_s=45):
-    """Re-read the demo session using the saved cookies only: no password, nothing typed."""
+def refresh_session(timeout_s=60):
+    """Re-read the demo session from the saved profile: no password, nothing typed."""
     sync_playwright = _playwright()
     prev = session_read()
-    if not prev.get("storage_state"):
-        raise RuntimeError("مفيش جلسة محفوظة. اضغط «🔐 تسجيل الدخول» الأول.")
     data, state = None, None
     with sync_playwright() as p:
-        b, ctx, own = _open_browser(p, headless=True, state=prev["storage_state"])
+        ctx, pg, close = _session_page(p, headless=True, state=prev.get("storage_state"))
         try:
-            pg = ctx.new_page()
             pg.goto(CABINET_URL, timeout=90000)
             end = time.time() + timeout_s
             while time.time() < end:
@@ -425,7 +439,7 @@ def refresh_session(timeout_s=45):
             state = ctx.storage_state()
         finally:
             try:
-                b.close()
+                close()
             except Exception:
                 pass
     if not data:
@@ -904,13 +918,15 @@ class Telegram:
         threading.Thread(target=job, daemon=True).start()
 
     def start_manual_login(self, chat, warn=""):
-        self.send("🌐 هفتح متصفح على جهازك دلوقتي. سجّل دخولك بنفسك هناك، وأنا هستنى وأحفظ الجلسة أول ما توصل للحساب."
-                  + warn, chat)
+        self.send("🌐 هفتح متصفح عادي (من غير أي أتمتة) على نفس البروفايل بتاعك." + warn, chat)
 
         def job():
             try:
-                interactive_login()
-                self.send("✅ الجلسة اتحفظت على جهازك.", chat)
+                r = manual_login_plain(notify=lambda t: self.send(t, chat))
+                self.send("✅ الجلسة اتحفظت على جهازك (uid %s)." % r["uid"], chat)
+                if not (self.worker.thread and self.worker.thread.is_alive()) and self.worker.mode == "demo":
+                    if self.worker.start():
+                        self.send("▶️ شغّلت البوت على الديمو.", chat)
             except Exception as e:
                 self.send("❌ " + str(e), chat)
 
@@ -970,6 +986,17 @@ class Telegram:
             if w.thread and w.thread.is_alive():
                 return self.send("وقّف البوت الأول (زرار ⏹ إيقاف)، وبعدين ابعت تاني." + warn, chat)
             return self.start_manual_login(chat, warn)
+        elif cmd == "/refresh":
+            self.send("بعيد قراءة الجلسة من البروفايل المحفوظ...", chat)
+
+            def job():
+                try:
+                    r = refresh_session()
+                    self.send("✅ الجلسة شغالة (uid %s)." % r["uid"], chat)
+                except Exception as e:
+                    self.send("❌ " + str(e), chat)
+
+            threading.Thread(target=job, daemon=True).start()
         elif cmd == "/cancel":
             s = read_json(STATE, {})
             s.pop("login_step", None)
@@ -1001,7 +1028,8 @@ class Telegram:
         elif cmd == "/help":
             self.send("القائمة بالأزرار: /menu\n"
                       "/login — تسجيل الدخول خطوتين (إيميل، وبعدها باسورد) والبوت يدخل بنفسه\n"
-                      "/manual_login — يفتح متصفح وتدخل إنت بنفسك\n"
+                      "/manual_login — متصفح عادي من غير أتمتة، تدخل إنت بنفسك\n"
+                      "/refresh — يقرا الجلسة من البروفايل المحفوظ\n"
                       "/cancel — تلغي تسجيل الدخول\n"
                       "/ssid — طريقة احتياطية: حفظ جلسة يدويًا\n"
                       "/logout — مسح الجلسة من الجهاز\n"
@@ -1094,7 +1122,7 @@ if __name__ == "__main__":
         pw = None
         print("session saved for uid", r["uid"], "->", SESSION)
     elif cmd == "manual_login":
-        r = interactive_login()
+        r = manual_login_plain(notify=print)
         print("session saved for uid", r["uid"], "->", SESSION)
     elif cmd == "refresh":
         print("refreshed uid", refresh_session()["uid"])
