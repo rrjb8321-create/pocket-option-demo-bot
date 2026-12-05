@@ -211,4 +211,63 @@ class FakePage:
 
 assert bot._captcha_visible(FakePage()) is True
 
+# 15. the browser no longer announces itself as automated
+assert "--disable-blink-features=AutomationControlled" in bot._stealth_args()
+assert "navigator, 'webdriver'" in bot.STEALTH_JS
+assert bot.PROFILE.endswith("chrome_profile")
+
+# 16. navigation: slow is retried, unreachable is said plainly, no traceback
+class TimeoutPage:
+    def __init__(self):
+        self.calls = 0
+
+    def goto(self, url, **kw):
+        self.calls += 1
+        assert kw.get("wait_until") == "domcontentloaded", kw
+        raise Exception("Page.goto: Timeout 90000ms exceeded.")
+
+
+p1 = TimeoutPage()
+lines = []
+try:
+    bot._goto(p1, "https://x/", notify=lines.append, tries=2)
+    raise AssertionError("should have failed")
+except RuntimeError as e:
+    assert "بطيء" in str(e), str(e)
+assert p1.calls == 2 and len(lines) == 4, (p1.calls, lines)
+
+
+class BlockedPage:
+    def goto(self, url, **kw):
+        raise Exception("net::ERR_NAME_NOT_RESOLVED at https://pocketoption.com/")
+
+
+try:
+    bot._goto(BlockedPage(), "https://x/")
+    raise AssertionError("should have failed")
+except RuntimeError as e:
+    assert "حجب" in str(e), str(e)
+
+
+class OkPage:
+    def goto(self, url, **kw):
+        return None
+
+
+assert bot._goto(OkPage(), "https://x/") is True
+
+# a dead host answers the reachability check with a plain "not reachable"
+_real = bot.LOGIN_URL
+bot.LOGIN_URL = "https://127.0.0.1:9/"
+try:
+    r = bot.reachability(timeout=3)
+    assert r["ok"] is False and r["detail"], r
+    try:
+        bot.check_reachable()
+        raise AssertionError("should have failed")
+    except RuntimeError as e:
+        assert "محجوب" in str(e) or "مش واصل" in str(e), str(e)
+finally:
+    bot.LOGIN_URL = _real
+
 print("ALL TESTS PASSED")
