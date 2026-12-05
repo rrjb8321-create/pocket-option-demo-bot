@@ -1,5 +1,6 @@
 .env
 .creds.json
+po_session.json
 state.json
 trades.jsonl
 venv/
